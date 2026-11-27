@@ -1512,6 +1512,18 @@ def validate_args(args, defaults={}):
     if args.load_main_params_from_ckpt:
         assert args.no_load_optim, '--load-main-params-from-ckpt must be used with --no-load-optim.'
 
+    if args.ckpt_save_metadata_gloo and (
+        args.ckpt_format != "torch_dist"
+        or args.async_save
+        or args.ckpt_staging != "streamed"
+        or args.ckpt_assume_constant_structure
+        or args.non_persistent_save_interval
+    ):
+        raise ValueError(
+            "--ckpt-save-metadata-gloo requires synchronous streamed torch_dist saves "
+            "without cached plans or non-persistent checkpoints."
+        )
+
     if args.use_dist_ckpt and args.async_save:
         if not args.use_persistent_ckpt_worker:
             warn_rank_0(
@@ -3330,6 +3342,11 @@ def _add_checkpointing_args(parser):
                        help='Number of workers for distributed checkpointing. '
                        'Only used for async save. '
                        'If set to 1, the checkpointing is performed in a single process.')
+    group.add_argument(
+        '--ckpt-save-metadata-gloo', action='store_true',
+        help='Use a separate world-size CPU Gloo group for synchronous torch_dist save '
+             'plans and write receipts. Training, tensor writes and checkpoint loads are unchanged.',
+    )
     group.add_argument('--ckpt-fully-parallel-save', action='store_true',
                        dest='ckpt_fully_parallel_save_deprecated',
                        help='Deprecated: see --no-ckpt-fully-parallel-save.')

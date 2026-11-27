@@ -8,6 +8,7 @@ import warnings
 from abc import ABC
 from collections import defaultdict
 from contextlib import contextmanager
+from datetime import timedelta
 from itertools import product
 from logging import getLogger
 from pathlib import Path
@@ -609,6 +610,7 @@ class TorchDistSaveShardedStrategy:
         thread_count: int = 1,
         cached_metadata: bool = False,
         separation_hint: Optional[str] = None,
+        metadata_gloo: bool = False,
     ):
         """Adds parameters specific to PyT Distributed format
         Args:
@@ -623,11 +625,14 @@ class TorchDistSaveShardedStrategy:
                 gathering local metadata every checkpointing invocation
             separation_hint(str, optional): If provided, all tensors whose keys have this
                 prefix will be saved to a separate file.
+            metadata_gloo (bool): Use a temporary CPU group for synchronous streamed save
+                planning and write-result metadata, separate from the training group.
         """
         self.backend = backend
         self.version = version
         self.keep_only_main_replica = keep_only_main_replica
         self.thread_count = thread_count
+        self.metadata_gloo = metadata_gloo
         # Host staging of GPU shards, see FileSystemWriterAsync.staging_mode. Anything other
         # than "pinned" is only implemented by the MCore writer, so async_save switches to
         # the mcore backend for those modes.
@@ -659,6 +664,20 @@ class TorchDistSaveShardedStrategy:
     def save(self, sharded_state_dict: ShardedStateDict, checkpoint_dir: Path):
         """Each async strategy can be trivially used as a sync strategy."""
         strategy = "nvrx" if HAVE_NVRX else "mcore"
+        if self.metadata_gloo:
+            if self.staging_mode != "streamed" or self.use_cached_ckpt_structure:
+                raise ValueError("Gloo save metadata requires streamed staging and uncached plans")
+            # All ranks enter this synchronous save, in the default world's rank order.
+            # Keep the group alive through the write-result gather and status broadcast.
+            group = torch.distributed.new_group(backend="gloo", timeout=timedelta(minutes=5))
+            try:
+                request = self.async_save(
+                    sharded_state_dict, checkpoint_dir, async_strategy="mcore", _metadata_group=group
+                )
+                request.execute_sync()
+            finally:
+                torch.distributed.destroy_process_group(group)
+            return
         async_request = self.async_save(sharded_state_dict, checkpoint_dir, async_strategy=strategy)
         async_request.execute_sync()
         del async_request
@@ -668,6 +687,8 @@ class TorchDistSaveShardedStrategy:
         sharded_state_dict: ShardedStateDict,
         checkpoint_dir: Path,
         async_strategy: str = "nvrx",
+        *,
+        _metadata_group: Optional[torch.distributed.ProcessGroup] = None,
     ) -> AsyncRequest | NVRxAsyncRequest:
         """Translates MCore ShardedTensors to PyT ShardedTensors & saves in PyT Distributed format.
 
@@ -693,6 +714,12 @@ class TorchDistSaveShardedStrategy:
 
         if self.separation_hint is not None and self.thread_count <= 1:
             self.thread_count = 2
+
+        if self.metadata_gloo and _metadata_group is None:
+            raise ValueError("Gloo save metadata is only supported by synchronous save()")
+
+        if _metadata_group is not None and (not self.metadata_gloo or async_strategy != "mcore"):
+            raise ValueError("A save metadata group requires the synchronous MCore path")
 
         # Get async modules
         if self.staging_mode != "pinned" and async_strategy != "mcore":
@@ -755,7 +782,7 @@ class TorchDistSaveShardedStrategy:
         save_state_dict_ret = save_state_dict_async_plan(
             pyt_state_dict,
             writer,
-            None,
+            _metadata_group,
             coordinator,
             # flatten_sharded_tensors=False: MCore doesn't use nested ShardedTensors (FSDP 2D),
             # so skip the expensive traverse_state_dict copy in _flatten_sharded_tensors

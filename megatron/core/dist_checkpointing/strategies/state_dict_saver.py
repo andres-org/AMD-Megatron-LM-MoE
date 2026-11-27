@@ -248,9 +248,12 @@ def save_state_dict_async_finalize(
 
     # Broadcast failure status to all ranks to raise exceptions everywhere if needed.
     # The failure details are only raised on the coordinator.
-    failures_occurred = torch.tensor(
-        [int(len(node_failures) > 0)], dtype=torch.int, device=torch.cuda.current_device()
+    group = dist_wrapper.group
+    device = (
+        "cpu" if group is not None and dist.get_backend(group) == "gloo"
+        else torch.cuda.current_device()
     )
+    failures_occurred = torch.tensor([int(len(node_failures) > 0)], dtype=torch.int, device=device)
     torch.distributed.broadcast(
         failures_occurred, src=dist_wrapper.coordinator_rank, group=dist_wrapper.group
     )

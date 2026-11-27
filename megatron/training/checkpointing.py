@@ -655,7 +655,9 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
                     f"validate_sharding_integrity = True"
                 )
                 validate_sharding_integrity = True
-                save_strategy = TorchDistSaveShardedStrategy()
+                save_strategy = TorchDistSaveShardedStrategy(
+                    metadata_gloo=getattr(args, "ckpt_save_metadata_gloo", False)
+                )
                 staging = getattr(args, 'ckpt_staging', 'pinned')
                 if staging == 'streamed' and args.async_save:
                     logger.warning('--ckpt-staging streamed needs the GPU in the writing process; '
