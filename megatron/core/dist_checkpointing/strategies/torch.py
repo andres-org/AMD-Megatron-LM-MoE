@@ -633,6 +633,7 @@ class TorchDistSaveShardedStrategy:
         self.keep_only_main_replica = keep_only_main_replica
         self.thread_count = thread_count
         self.metadata_gloo = metadata_gloo
+        self.streamed_writer_lock: Optional[Path] = None
         # Host staging of GPU shards, see FileSystemWriterAsync.staging_mode. Anything other
         # than "pinned" is only implemented by the MCore writer, so async_save switches to
         # the mcore backend for those modes.
@@ -739,6 +740,12 @@ class TorchDistSaveShardedStrategy:
 
         async_writer_kwargs = {}
         state_dict_saver_kwargs = {}
+        if self.streamed_writer_lock is not None:
+            if _metadata_group is None or async_strategy != "mcore" or self.staging_mode != "streamed":
+                raise ValueError("a local writer slot requires synchronous streamed Gloo save metadata")
+            if self.thread_count != 1 or self.separation_hint is not None:
+                raise ValueError("a local writer slot requires one write bucket per rank")
+            async_writer_kwargs["streamed_writer_lock"] = self.streamed_writer_lock
 
         if async_strategy == "nvrx":
             if self._metadata_cache is None:

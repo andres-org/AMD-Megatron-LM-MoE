@@ -1524,6 +1524,9 @@ def validate_args(args, defaults={}):
             "without cached plans or non-persistent checkpoints."
         )
 
+    if args.ckpt_serialize_node_writers and not args.ckpt_save_metadata_gloo:
+        raise ValueError("--ckpt-serialize-node-writers requires --ckpt-save-metadata-gloo")
+
     if args.use_dist_ckpt and args.async_save:
         if not args.use_persistent_ckpt_worker:
             warn_rank_0(
@@ -3346,6 +3349,11 @@ def _add_checkpointing_args(parser):
         '--ckpt-save-metadata-gloo', action='store_true',
         help='Use a separate world-size CPU Gloo group for synchronous torch_dist save '
              'plans and write receipts. Training, tensor writes and checkpoint loads are unchanged.',
+    )
+    group.add_argument(
+        '--ckpt-serialize-node-writers', action='store_true',
+        help='Allow one active streamed checkpoint writer per node. Requires synchronous '
+             'Gloo save metadata and a job-local TMPDIR layout.',
     )
     group.add_argument('--ckpt-fully-parallel-save', action='store_true',
                        dest='ckpt_fully_parallel_save_deprecated',

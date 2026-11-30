@@ -664,6 +664,12 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
                                    'falling back to pageable staging for --async-save')
                     staging = 'pageable'
                 save_strategy.staging_mode = staging
+                if getattr(args, "ckpt_serialize_node_writers", False):
+                    from megatron.core.dist_checkpointing.strategies.writer_slot import node_writer_lock
+
+                    save_strategy.streamed_writer_lock = node_writer_lock(
+                        os.environ["TMPDIR"], torch.distributed.get_rank()
+                    )
                 if args.ckpt_assume_constant_structure and args.ckpt_format == 'torch_dist':
                     print_rank_0(
                         f"ckpt_assume_constant_structure"

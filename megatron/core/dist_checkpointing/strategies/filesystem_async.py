@@ -93,6 +93,7 @@ class FileSystemWriterAsync(FileSystemWriter):
         *args,
         separation_hint: Optional[str] = None,
         use_msc: bool = False,
+        streamed_writer_lock: Optional[Path] = None,
         **kwargs,
     ):
         self.checkpoint_dir = path
@@ -104,6 +105,9 @@ class FileSystemWriterAsync(FileSystemWriter):
         # host peak is one tensor instead of the whole shard). Streamed needs the GPU in the
         # writing process, i.e. synchronous saves.
         self.staging_mode = kwargs.pop("staging_mode", "pinned")
+        if streamed_writer_lock is not None and self.staging_mode != "streamed":
+            raise ValueError("a local writer slot requires streamed staging")
+        self.streamed_writer_lock = streamed_writer_lock
 
         super().__init__(path, *args, **kwargs)
         if not self.single_file_per_rank:
@@ -230,11 +234,13 @@ class FileSystemWriterAsync(FileSystemWriter):
             preload_fn = partial(
                 self.preload_tensors, self.write_buckets, self.staging_mode == "pinned"
             )
-        return (
-            partial(self.write_preloaded_data_multithread, transform_list, self.use_msc),
-            preload_fn,
-            [torch.distributed.get_rank(), self.write_buckets, self.results_queue],
-        )
+        write = partial(self.write_preloaded_data_multithread, transform_list, self.use_msc)
+        if self.streamed_writer_lock is not None:
+            from .writer_slot import run_with_writer_slot
+
+            # AsyncRequest's existing distributed barrier runs after this callable returns.
+            write = partial(run_with_writer_slot, self.streamed_writer_lock, write)
+        return write, preload_fn, [torch.distributed.get_rank(), self.write_buckets, self.results_queue]
 
     @staticmethod
     def preload_tensors(write_buckets: List[WriteBucket], non_blocking=True) -> List[WriteBucket]:
