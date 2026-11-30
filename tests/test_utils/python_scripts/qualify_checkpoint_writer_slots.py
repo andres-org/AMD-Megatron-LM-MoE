@@ -5,6 +5,7 @@ import json
 import os
 import socket
 from datetime import timedelta
+from functools import wraps
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic_ns
@@ -82,6 +83,8 @@ def run_arm(root, rank, world, mode):
             emit("prepare_exit", **snapshot())
             return result
 
+        # The native writer uses inspect.signature to decide whether to pass use_msc.
+        @wraps(write)
         def observe_write(*args, **kwargs):
             nonlocal writing
             emit("write_enter", **snapshot())
@@ -95,6 +98,8 @@ def run_arm(root, rank, world, mode):
                 writing = False
                 emit("write_exit", **snapshot())
 
+        # Preserve the writer's separate serialization_format capability check.
+        @wraps(item)
         def observe_item(transforms, stream, data, write_item, storage_key, **kwargs):
             nonlocal n_items
             if not isinstance(data, torch.Tensor):
