@@ -26,6 +26,14 @@ SHAPE = (3584, 8960)
 COPIES = 8
 
 
+def optional_memory_psi(path=Path("/proc/pressure/memory")):
+    """Report unavailable kernel telemetry explicitly without failing the checkpoint."""
+    try:
+        return dict(status="available", value=path.read_text().strip())
+    except (FileNotFoundError, PermissionError) as error:
+        return dict(status="unavailable", reason=type(error).__name__)
+
+
 def snapshot():
     """Capture this rank's node memory and CPU process memory without GPU synchronization."""
     keys = {"MemAvailable", "Dirty", "Writeback", "AnonPages", "Shmem", "Cached", "Unevictable"}
@@ -33,8 +41,7 @@ def snapshot():
               for k, _, v in [line.partition(":")] if k in keys}
     process = {k: int(v.split()[0]) for line in Path("/proc/self/status").read_text().splitlines()
                for k, _, v in [line.partition(":")] if k in {"VmRSS", "VmHWM", "RssAnon"}}
-    return dict(mem_kib=memory, process_kib=process,
-                memory_psi=Path("/proc/pressure/memory").read_text().strip())
+    return dict(mem_kib=memory, process_kib=process, memory_psi=optional_memory_psi())
 
 
 def run_arm(root, rank, world, mode):
