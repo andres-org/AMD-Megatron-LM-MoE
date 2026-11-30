@@ -611,6 +611,7 @@ class TorchDistSaveShardedStrategy:
         cached_metadata: bool = False,
         separation_hint: Optional[str] = None,
         metadata_gloo: bool = False,
+        sync_local_results: bool = False,
     ):
         """Adds parameters specific to PyT Distributed format
         Args:
@@ -627,12 +628,16 @@ class TorchDistSaveShardedStrategy:
                 prefix will be saved to a separate file.
             metadata_gloo (bool): Use a temporary CPU group for synchronous streamed save
                 planning and write-result metadata, separate from the training group.
+            sync_local_results (bool): Keep local writer receipts in process for that save path.
         """
         self.backend = backend
         self.version = version
         self.keep_only_main_replica = keep_only_main_replica
         self.thread_count = thread_count
         self.metadata_gloo = metadata_gloo
+        if sync_local_results and not metadata_gloo:
+            raise ValueError("local checkpoint results require synchronous Gloo save metadata")
+        self.sync_local_results = sync_local_results
         self.streamed_writer_lock: Optional[Path] = None
         # Host staging of GPU shards, see FileSystemWriterAsync.staging_mode. Anything other
         # than "pinned" is only implemented by the MCore writer, so async_save switches to
@@ -673,7 +678,8 @@ class TorchDistSaveShardedStrategy:
             group = torch.distributed.new_group(backend="gloo", timeout=timedelta(minutes=5))
             try:
                 request = self.async_save(
-                    sharded_state_dict, checkpoint_dir, async_strategy="mcore", _metadata_group=group
+                    sharded_state_dict, checkpoint_dir, async_strategy="mcore", _metadata_group=group,
+                    _local_results_queue=self.sync_local_results,
                 )
                 request.execute_sync()
             finally:
@@ -690,6 +696,7 @@ class TorchDistSaveShardedStrategy:
         async_strategy: str = "nvrx",
         *,
         _metadata_group: Optional[torch.distributed.ProcessGroup] = None,
+        _local_results_queue: bool = False,
     ) -> AsyncRequest | NVRxAsyncRequest:
         """Translates MCore ShardedTensors to PyT ShardedTensors & saves in PyT Distributed format.
 
@@ -721,6 +728,10 @@ class TorchDistSaveShardedStrategy:
 
         if _metadata_group is not None and (not self.metadata_gloo or async_strategy != "mcore"):
             raise ValueError("A save metadata group requires the synchronous MCore path")
+        if _local_results_queue and (
+            not self.sync_local_results or _metadata_group is None or self.staging_mode != "streamed"
+        ):
+            raise ValueError("local checkpoint results require synchronous streamed Gloo save metadata")
 
         # Get async modules
         if self.staging_mode != "pinned" and async_strategy != "mcore":
@@ -740,6 +751,8 @@ class TorchDistSaveShardedStrategy:
 
         async_writer_kwargs = {}
         state_dict_saver_kwargs = {}
+        if _local_results_queue:
+            async_writer_kwargs["local_results_queue"] = True
         if self.streamed_writer_lock is not None:
             if _metadata_group is None or async_strategy != "mcore" or self.staging_mode != "streamed":
                 raise ValueError("a local writer slot requires synchronous streamed Gloo save metadata")

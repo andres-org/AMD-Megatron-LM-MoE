@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import queue
 import socket
 from datetime import timedelta
 from functools import wraps
@@ -14,6 +15,7 @@ from unittest.mock import patch
 import torch
 from torch import distributed as dist
 from torch.distributed.checkpoint import SavePlan
+from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.storage import WriteResult
 
 from megatron.core.dist_checkpointing import ShardedObject, ShardedTensor, load, save
@@ -43,6 +45,31 @@ def snapshot():
     process = {k: int(v.split()[0]) for line in Path("/proc/self/status").read_text().splitlines()
                for k, _, v in [line.partition(":")] if k in {"VmRSS", "VmHWM", "RssAnon"}}
     return dict(mem_kib=memory, process_kib=process, memory_psi=optional_memory_psi())
+
+
+def child_rss_kib():
+    """Report direct child RSS when procfs exposes it; RSS is not unique memory."""
+    tasks = Path("/proc/self/task")
+    children = set()
+    try:
+        for task in tasks.iterdir():
+            try:
+                children.update(int(pid) for pid in (task / "children").read_text().split())
+            except FileNotFoundError:
+                continue
+    except OSError:
+        return None
+    rss = {}
+    for pid in sorted(children):
+        try:
+            lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if line.startswith("VmRSS:"):
+                rss[pid] = int(line.split()[1])
+                break
+    return rss
 
 
 def run_arm(root, rank, world, mode):
@@ -76,11 +103,19 @@ def run_arm(root, rank, world, mode):
                                   monotonic_ns=monotonic_ns(), **fields)), file=events, flush=True)
 
         def observe_prepare(writer, *args):
-            emit("prepare_enter", **snapshot())
+            compare_queue = mode in ("manager", "local")
+            extra = {"child_rss_kib": child_rss_kib()} if compare_queue else {}
+            emit("prepare_enter", **extra, **snapshot())
             result = prepare(writer, *args)
             if len(writer.write_buckets) != 1:
                 raise ValueError("fixture expected one bucket per rank")
-            emit("prepare_exit", **snapshot())
+            if compare_queue:
+                in_process = isinstance(writer.results_queue, queue.Queue)
+                if in_process != (mode == "local"):
+                    raise ValueError("unexpected synchronous writer results queue")
+                emit("prepare_exit", local_results=in_process, child_rss_kib=child_rss_kib(), **snapshot())
+            else:
+                emit("prepare_exit", **snapshot())
             return result
 
         # The native writer uses inspect.signature to decide whether to pass use_msc.
@@ -146,9 +181,9 @@ def run_arm(root, rank, world, mode):
                 stages.append("status")
             return broadcast(tensor, *args, **kwargs)
 
-        strategy = TorchDistSaveShardedStrategy(metadata_gloo=True)
+        strategy = TorchDistSaveShardedStrategy(metadata_gloo=True, sync_local_results=mode == "local")
         strategy.staging_mode = "streamed"
-        if mode == "one":
+        if mode in ("one", "manager", "local"):
             strategy.streamed_writer_lock = node_writer_lock(os.environ["TMPDIR"], rank)
         payload = state(empty=False)
         dist.barrier()
@@ -196,10 +231,50 @@ def run_arm(root, rank, world, mode):
     dist.barrier()
 
 
+def check_local_results_failure(root, rank, world):
+    """Inject a local writer failure and require the native all-rank failure path."""
+    checkpoint = root / "injected-failure"
+    if rank == 0:
+        checkpoint.mkdir()
+    dist.barrier()
+
+    cls = filesystem_async.FileSystemWriterAsync
+    write = cls.write_preloaded_data
+    marker = "injected synchronous writer failure"
+
+    @wraps(write)
+    def fail_on_rank_zero(*args, **kwargs):
+        if rank == 0:
+            raise OSError(marker)
+        return write(*args, **kwargs)
+
+    strategy = TorchDistSaveShardedStrategy(metadata_gloo=True, sync_local_results=True)
+    strategy.staging_mode = "streamed"
+    strategy.streamed_writer_lock = node_writer_lock(os.environ["TMPDIR"], rank)
+    weight = torch.full((128,), rank, device="cuda", dtype=torch.bfloat16)
+    state = {"weight": ShardedTensor.from_rank_offsets("weight", weight, (0, rank, world))}
+    try:
+        with patch.object(cls, "write_preloaded_data", staticmethod(fail_on_rank_zero)):
+            save(state, str(checkpoint), strategy)
+    except CheckpointException as error:
+        if rank == 0 and (set(error.failures) != {0} or marker not in str(error)):
+            raise ValueError("did not receive the expected rank-zero writer failure") from error
+    else:
+        raise ValueError("injected writer failure did not propagate")
+
+    if any((checkpoint / name).exists()
+           for name in (".metadata", "metadata.json", "latest_checkpointed_iteration.txt")):
+        raise ValueError("a failed save was marked complete")
+    with (root / f"injected-failure-rank-{rank}.json").open("x") as receipt:
+        json.dump({"rank": rank, "host": socket.gethostname(), "failure_propagated": True}, receipt)
+    dist.barrier()
+
+
 def main():
     """Run two arms on the same two nodes; retain both checkpoints and traces."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--compare-local-results", action="store_true")
     args = parser.parse_args()
     if (int(os.environ["WORLD_SIZE"]) != 8 or not dist.is_gloo_available()
             or not MultiStorageClientFeature.is_enabled()):
@@ -215,8 +290,12 @@ def main():
         if rank == 0:
             args.root.mkdir()
         dist.barrier()
-        for mode in ("four", "one"):
+        # Run the local arm first: the process-global manager stays alive once created.
+        modes = ("local", "manager") if args.compare_local_results else ("four", "one")
+        for mode in modes:
             run_arm(args.root, rank, world, mode)
+        if args.compare_local_results:
+            check_local_results_failure(args.root, rank, world)
     finally:
         dist.destroy_process_group()
 

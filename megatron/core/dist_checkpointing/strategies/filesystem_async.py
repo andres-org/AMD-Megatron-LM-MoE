@@ -94,6 +94,7 @@ class FileSystemWriterAsync(FileSystemWriter):
         separation_hint: Optional[str] = None,
         use_msc: bool = False,
         streamed_writer_lock: Optional[Path] = None,
+        local_results_queue: bool = False,
         **kwargs,
     ):
         self.checkpoint_dir = path
@@ -108,6 +109,9 @@ class FileSystemWriterAsync(FileSystemWriter):
         if streamed_writer_lock is not None and self.staging_mode != "streamed":
             raise ValueError("a local writer slot requires streamed staging")
         self.streamed_writer_lock = streamed_writer_lock
+        if local_results_queue and self.staging_mode != "streamed":
+            raise ValueError("a local results queue requires streamed staging")
+        self.local_results_queue = local_results_queue
 
         super().__init__(path, *args, **kwargs)
         if not self.single_file_per_rank:
@@ -119,7 +123,7 @@ class FileSystemWriterAsync(FileSystemWriter):
 
         # Intermediate state between preparation and finalization
         self.write_buckets: Optional[List[WriteBucket]] = None
-        self.results_queue: Optional[mp.Queue] = None
+        self.results_queue: Optional[Union[mp.Queue, queue.Queue]] = None
         self.separation_hint = separation_hint
 
     def prepare_write_data(self, plan: SavePlan, planner: SavePlanner) -> None:
@@ -208,7 +212,8 @@ class FileSystemWriterAsync(FileSystemWriter):
                 len(self.write_buckets),
                 self.thread_count,
             )
-            self.results_queue = get_write_results_queue()
+            # The synchronous request calls the writer and its finalizer in this process.
+            self.results_queue = queue.Queue() if self.local_results_queue else get_write_results_queue()
         else:
             self.results_queue = None
         end = time()
@@ -274,7 +279,7 @@ class FileSystemWriterAsync(FileSystemWriter):
         use_msc: bool,
         rank: int,
         write_buckets: List[WriteBucket],
-        global_results_queue: mp.Queue,
+        global_results_queue: Union[mp.Queue, queue.Queue],
     ) -> None:
         """
         Performs saving data to storage with multiple threads.

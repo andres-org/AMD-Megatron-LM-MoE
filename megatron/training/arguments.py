@@ -1526,6 +1526,8 @@ def validate_args(args, defaults={}):
 
     if args.ckpt_serialize_node_writers and not args.ckpt_save_metadata_gloo:
         raise ValueError("--ckpt-serialize-node-writers requires --ckpt-save-metadata-gloo")
+    if args.ckpt_sync_local_results and not args.ckpt_save_metadata_gloo:
+        raise ValueError("--ckpt-sync-local-results requires --ckpt-save-metadata-gloo")
 
     if args.use_dist_ckpt and args.async_save:
         if not args.use_persistent_ckpt_worker:
@@ -3354,6 +3356,10 @@ def _add_checkpointing_args(parser):
         '--ckpt-serialize-node-writers', action='store_true',
         help='Allow one active streamed checkpoint writer per node. Requires synchronous '
              'Gloo save metadata and a job-local TMPDIR layout.',
+    )
+    group.add_argument(
+        '--ckpt-sync-local-results', action='store_true',
+        help='Use an in-process writer results queue for synchronous streamed Gloo checkpoints.',
     )
     group.add_argument('--ckpt-fully-parallel-save', action='store_true',
                        dest='ckpt_fully_parallel_save_deprecated',
