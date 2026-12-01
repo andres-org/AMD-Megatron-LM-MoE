@@ -2,6 +2,7 @@
 
 """Megatron initialization."""
 import logging
+import math
 import os
 import random
 import time
@@ -36,6 +37,7 @@ from megatron.training.utils import is_rank0
 from megatron.training.yaml_arguments import validate_yaml
 
 logger = logging.getLogger(__name__)
+_GPU_MEMORY_CAP_ENV = "APERTUS_GPU_MEM_CAP_GIB"
 
 
 def initialize_megatron(
@@ -275,12 +277,43 @@ def _initialize_tp_communicators():
         )
 
 
+def _apply_gpu_memory_cap(value, device_id, rank):
+    """Limit the selected GPU's PyTorch allocator, not total node memory."""
+    try:
+        cap_gib = float(value)
+    except ValueError as error:
+        raise ValueError(f"{_GPU_MEMORY_CAP_ENV} must be a finite positive number") from error
+    if not math.isfinite(cap_gib) or cap_gib <= 0:
+        raise ValueError(f"{_GPU_MEMORY_CAP_ENV} must be a finite positive number")
+
+    gib = 1 << 30
+    total_bytes = torch.cuda.get_device_properties(device_id).total_memory
+    cap_bytes = cap_gib * gib
+    if not 1 <= cap_bytes <= total_bytes:
+        raise ValueError(
+            f"{_GPU_MEMORY_CAP_ENV}={value!r} must specify at least one byte and no more "
+            f"than the {total_bytes / gib:.3f} GiB visible on {device_id}"
+        )
+    fraction = cap_bytes / total_bytes
+    torch.cuda.set_per_process_memory_fraction(fraction, device=device_id)
+    print(
+        f"[GPU allocator cap] rank {rank} device {device_id}: "
+        f"{cap_gib:.9g} GiB of {total_bytes / gib:.9g} GiB (fraction {fraction:.9g})",
+        flush=True,
+    )
+
+
 def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, store):
     """Initialize torch.distributed and core model parallel."""
     args = get_args()
 
+    cap = os.environ.get(_GPU_MEMORY_CAP_ENV)
     device_count = torch.cuda.device_count()
     if torch.distributed.is_initialized():
+        if cap is not None:
+            raise ValueError(
+                f"{_GPU_MEMORY_CAP_ENV} requires Megatron to select the GPU before distributed initialization"
+            )
 
         print_rank_0("torch distributed is already initialized, skipping initialization ...")
         args.rank = torch.distributed.get_rank()
@@ -295,6 +328,11 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
             device_id = torch.device(f'cuda:{args.local_rank}')
         else:
             device_id = None
+
+        if cap is not None:
+            if device_id is None:
+                raise ValueError(f"{_GPU_MEMORY_CAP_ENV} requires a visible GPU")
+            _apply_gpu_memory_cap(cap, device_id, args.rank)
 
         # Set to non-default stream for cudagraph capturing.
         if args.cuda_graph_impl == "transformer_engine":
