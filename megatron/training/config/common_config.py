@@ -74,6 +74,11 @@ class DistributedInitConfig:
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""
 
+    eager_nccl_init: bool = False
+    """Bind the selected GPU when creating the default NCCL process group to
+    request eager communicator initialization. Does not affect existing groups,
+    fake groups, CPU-only runs, or other backends."""
+
     distributed_timeout_minutes: int = 10
     """Timeout minutes for torch.distributed."""
 

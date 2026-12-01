@@ -358,6 +358,15 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
             init_process_group_kwargs['backend'] = 'fake'
             init_process_group_kwargs['store'] = store
 
+        # Check the effective backend after the fake-group override.
+        if (
+            getattr(args, 'eager_nccl_init', False)
+            and device_id is not None
+            and init_process_group_kwargs['backend'] == 'nccl'
+        ):
+            init_process_group_kwargs['device_id'] = device_id
+            print_rank_0("> requesting eager NCCL initialization with a bound GPU")
+
         torch.distributed.init_process_group(**init_process_group_kwargs)
         inprocess_restart.maybe_force_nccl_backend_init(device_id)
 
