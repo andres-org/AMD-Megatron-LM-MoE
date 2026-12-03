@@ -76,6 +76,13 @@ For NGC container setup and all installation options, see the **[Installation Gu
 - **[Parallelism Strategies](https://docs.nvidia.com/megatron-core/developer-guide/latest/user-guide/parallelism-guide.html)** - Scale training across GPUs with TP, PP, DP, EP, and CP
 - **[Contribution Guide](https://docs.nvidia.com/megatron-core/developer-guide/latest/developer/contribute.html)** - How to contribute to Megatron Core
 
+### Histogram router recomputation consistency
+
+Histogram quantile routing uses the same top-(k+1) selection in both gradient modes during training, so checkpoint forward and recomputation agree at tied scores.
+Only histogram-statistics accumulation remains conditional on gradient mode.
+This carries the consistency correction from `e242f3c3`; gradient-enabled routing, inference routing, Marin estimators and the model architecture are unchanged.
+The CUDA regression `test_histogram_router_keeps_tied_experts_across_gradient_modes` exercises a tied top8 boundary with 256 experts.
+
 ### Optional communicator initialization
 
 Set `MEGATRON_COMM_WARMUP=1` on every rank to initialize existing NCCL process groups and both batched and unbatched pipeline peers before model allocation.

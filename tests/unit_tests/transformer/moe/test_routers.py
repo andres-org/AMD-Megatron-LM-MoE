@@ -1193,3 +1193,38 @@ def test_expert_bias_ignores_padding_tokens():
     finally:
         unset_num_microbatches_calculator()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_histogram_router_keeps_tied_experts_across_gradient_modes():
+    """Checkpoint forward and recomputation must select identical tied experts."""
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        config = TransformerConfig(
+            num_layers=1, hidden_size=32, num_attention_heads=4,
+            num_moe_experts=256, moe_router_topk=8,
+            moe_router_load_balancing_type="quantile_balancing",
+            moe_router_quantile_balancing_method="histogram",
+            moe_router_quantile_balancing_num_bins=1000,
+            moe_router_score_function="sigmoid", moe_router_topk_scaling_factor=2.5,
+            moe_router_dtype="fp32", moe_router_pre_softmax=False,
+            bf16=True, params_dtype=torch.bfloat16,
+            use_cpu_initialization=True, add_bias_linear=False,
+        )
+        groups = ProcessGroupCollection(tp=None, cp=None, tp_cp=None, tp_dp_cp=None, ep=None)
+        router = TopKRouter(config, pg_collection=groups).cuda().train()
+        expert = torch.arange(256, device="cuda").view(1, -1)
+        token = torch.arange(128, device="cuda").view(-1, 1)
+        rotated = (expert - token) % 256
+        # Seven strict winners and four tied candidates for the eighth expert.
+        logits = torch.where(
+            rotated < 7, 9 - rotated, torch.where(rotated < 11, 1, -1)
+        ).float().requires_grad_()
+        with torch.no_grad():
+            forward_probs, forward_map, _ = router.quantile_balancing(logits)
+        with torch.enable_grad():
+            replay_probs, replay_map, _ = router.quantile_balancing(logits)
+        assert torch.equal(forward_map, replay_map)
+        torch.testing.assert_close(forward_probs, replay_probs, rtol=1e-6, atol=1e-6)
