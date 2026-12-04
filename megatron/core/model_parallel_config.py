@@ -296,6 +296,9 @@ class ModelParallelConfig:
        overlap_p2p_comm is True.
     """
 
+    async_batched_p2p: bool = False
+    """Batch only the existing asynchronous PP4/VPP2 P2P calls on eager RCCL."""
+
     batch_p2p_sync: bool = True
     """When using batch_isend_irecv, do a cuda.device.synchronize afterward to work around a bug in
        older version of PyTorch.
@@ -443,6 +446,24 @@ class ModelParallelConfig:
 
         if self.microbatch_group_size_per_vp_stage is None:
             self.microbatch_group_size_per_vp_stage = self.pipeline_model_parallel_size
+
+        if self.async_batched_p2p and (
+            not self.overlap_p2p_comm
+            or self.batch_p2p_comm
+            or self.overlap_p2p_comm_warmup_flush
+            or self.pipeline_model_parallel_size != 4
+            or self.virtual_pipeline_model_parallel_size != 2
+            or self.microbatch_group_size_per_vp_stage != 4
+            or self.pipeline_dtype != torch.bfloat16
+            or self.pipeline_model_parallel_comm_backend not in (None, "nccl")
+            or self.variable_seq_lengths
+            or self.mtp_standalone
+            or self.use_ring_exchange_p2p
+            or getattr(self, "cuda_graph_impl", "none") != "none"
+            or getattr(self, "enable_cuda_graph", False)
+            or getattr(self, "external_cuda_graph", False)
+        ):
+            raise ValueError("async_batched_p2p requires fixed-shape eager BF16 PP4/VPP2 overlap")
 
         if self.overlap_p2p_comm_warmup_flush:
             if not self.overlap_p2p_comm or self.batch_p2p_comm:

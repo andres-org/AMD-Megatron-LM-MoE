@@ -1,6 +1,8 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
+import os
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -23,33 +25,33 @@ def _batched_p2p_ops(
     group: torch.distributed.ProcessGroup,
     prev_pipeline_rank: int,
     next_pipeline_rank: int,
+    directional_handles: bool = False,
 ):
-    ops = []
-    if tensor_send_prev is not None:
-        send_prev_op = torch.distributed.P2POp(
-            torch.distributed.isend, tensor_send_prev, prev_pipeline_rank, group
-        )
-        ops.append(send_prev_op)
-    if tensor_recv_prev is not None:
-        recv_prev_op = torch.distributed.P2POp(
-            torch.distributed.irecv, tensor_recv_prev, prev_pipeline_rank, group
-        )
-        ops.append(recv_prev_op)
-    if tensor_send_next is not None:
-        send_next_op = torch.distributed.P2POp(
-            torch.distributed.isend, tensor_send_next, next_pipeline_rank, group
-        )
-        ops.append(send_next_op)
-    if tensor_recv_next is not None:
-        recv_next_op = torch.distributed.P2POp(
-            torch.distributed.irecv, tensor_recv_next, next_pipeline_rank, group
-        )
-        ops.append(recv_next_op)
-    if len(ops) > 0:
-        reqs = torch.distributed.batch_isend_irecv(ops)
-    else:
-        reqs = []
-    return reqs
+    """Post a P2P batch, optionally exposing one shared Work under directional keys."""
+    entries = (
+        ("send_prev", dist.isend, tensor_send_prev, prev_pipeline_rank),
+        ("recv_prev", dist.irecv, tensor_recv_prev, prev_pipeline_rank),
+        ("send_next", dist.isend, tensor_send_next, next_pipeline_rank),
+        ("recv_next", dist.irecv, tensor_recv_next, next_pipeline_rank),
+    )
+    ops = {
+        key: dist.P2POp(op, tensor, peer, group)
+        for key, op, tensor, peer in entries
+        if tensor is not None
+    }
+    if directional_handles and (
+        ops.keys() & {"send_next", "recv_prev"} and ops.keys() & {"send_prev", "recv_next"}
+    ):
+        raise ValueError("an asynchronous P2P batch must stay within one pipeline direction")
+    reqs = dist.batch_isend_irecv(list(ops.values())) if ops else []
+    if not directional_handles:
+        return reqs
+    if not ops:
+        return {}
+    if len(reqs) != 1 or reqs[0] is None:
+        raise RuntimeError("async_batched_p2p requires one coalesced RCCL Work per batch")
+    # Wait on the actual stream that uses the result; do not deduplicate waits across streams.
+    return dict.fromkeys(ops, reqs[0])
 
 
 def _p2p_ops(
@@ -151,6 +153,20 @@ class P2PCommunicator:
 
         world_size = self.pp_group.size()
         curr_rank_in_pg = self.pp_group.rank()
+
+        if config.async_batched_p2p:
+            device = torch.device("cuda", torch.cuda.current_device()) if torch.version.hip else None
+            if (
+                device is None
+                or world_size != 4
+                or dist.get_backend(pp_group) != "nccl"
+                or pp_group.bound_device_id != device
+                or not isinstance(pp_group._get_backend(device), dist.ProcessGroupNCCL)
+            ):
+                raise ValueError("async_batched_p2p requires the bound native PP4 RCCL group")
+            for name in ("TORCH_NCCL_BLOCKING_WAIT", "NCCL_BLOCKING_WAIT"):
+                if os.getenv(name, "0").lower() not in ("0", "false"):
+                    raise ValueError(f"async_batched_p2p requires nonblocking waits ({name})")
 
         next_rank_pg = (curr_rank_in_pg + 1) % world_size
         prev_rank_pg = (curr_rank_in_pg - 1) % world_size
@@ -374,6 +390,8 @@ class P2PCommunicator:
         elif config.batch_p2p_comm:
             assert wait_on_reqs
             p2p_func = _batched_p2p_ops
+        elif config.async_batched_p2p and not wait_on_reqs:
+            p2p_func = partial(_batched_p2p_ops, directional_handles=True)
         else:
             p2p_func = _p2p_ops
 

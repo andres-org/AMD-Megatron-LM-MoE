@@ -905,6 +905,8 @@ def forward_backward_pipelining_with_interleaving(
     # virtual_microbatch_id in [0, total_num_microbatches)
 
     config = get_model_config(model[0])
+    if config.async_batched_p2p and (p2p_communicator is not None or pg_collection is not None):
+        raise ValueError("async_batched_p2p requires the standard interleaved pipeline groups")
     if p2p_communicator is None and pg_collection is None:
         p2p_communicator = P2PCommunicator(
             pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
@@ -1433,6 +1435,7 @@ def forward_backward_pipelining_with_interleaving(
     bwd_recv_buffer = [None] * bwd_recv_buffer_size
     recv_prev_wait_handles = []
     send_next_wait_handle = None
+    async_batched_send_next_tail = None
     send_prev_wait_handle = None
     recv_next_wait_handles = []
 
@@ -1631,6 +1634,7 @@ def forward_backward_pipelining_with_interleaving(
             # Async forward send / receive
             def pp_post_forward(output_tensor, vp_stage=None):
                 nonlocal send_next_wait_handle
+                nonlocal async_batched_send_next_tail
                 nonlocal fwd_recv_buffer
                 nonlocal fwd_wait_handles
                 nonlocal recv_prev_wait_handles
@@ -1667,6 +1671,8 @@ def forward_backward_pipelining_with_interleaving(
                         if "send_next" in fwd_wait_handles
                         else None
                     )
+                    if config.async_batched_p2p and send_next_wait_handle is not None:
+                        async_batched_send_next_tail = send_next_wait_handle
                     if "recv_prev" in fwd_wait_handles:
                         recv_prev_wait_handles.append(fwd_wait_handles.pop("recv_prev"))
                 # assert fwd_wait_handles is not None
@@ -1913,6 +1919,11 @@ def forward_backward_pipelining_with_interleaving(
                 if recv_next:
                     output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
 
+        # Forward rotation may have waited on the schedule's comm stream, or
+        # replaced the handle with None on a no-send step. Join the tail here on
+        # the caller stream before the remaining gradient reductions.
+        if async_batched_send_next_tail is not None:
+            async_batched_send_next_tail.wait()
         if send_prev_wait_handle is not None:
             send_prev_wait_handle.wait()
 
