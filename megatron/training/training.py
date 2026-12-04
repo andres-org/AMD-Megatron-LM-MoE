@@ -1974,6 +1974,36 @@ def _pipeline_shape_args(args):
     return args.seq_length, args.micro_batch_size
 
 
+@functools.cache
+def _libcuda():
+    import ctypes
+
+    return ctypes.CDLL("libcuda.so.1")
+
+
+def reset_cuda_stack_limit():
+    """Lower the CUDA per-thread stack limit after a training step.
+
+    Enabled by APERTUS_CUDA_STACK_LIMIT_RESET=<bytes per thread> on CUDA builds.
+    CUDA raises the context stack limit when a kernel needs more local memory and keeps
+    reserving limit x resident threads for the whole GPU; it never lowers it. Triton
+    autotuning launches heavily spilling candidate configs (for example the FLA KDA
+    backward kernels) that leave about 14.5 KB per thread reserved, about 3.5 GiB on
+    GH200, although the selected configs need much less. CUDA raises the limit again on
+    demand, so lowering it after each step returns that memory to the caching allocator.
+    """
+    target = os.environ.get("APERTUS_CUDA_STACK_LIMIT_RESET")
+    if not target or torch.version.cuda is None:
+        return
+    import ctypes
+
+    cu_limit_stack_size = 0
+    torch.cuda.synchronize()
+    rc = _libcuda().cuCtxSetLimit(ctypes.c_int(cu_limit_stack_size), ctypes.c_size_t(int(target)))
+    if rc != 0:
+        raise RuntimeError(f"cuCtxSetLimit(CU_LIMIT_STACK_SIZE, {target}) failed: CUresult {rc}")
+
+
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None):
     """Single training step."""
     args = get_args()
@@ -3582,6 +3612,7 @@ def train(
                 forward_step_func, train_data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=iteration
             )
             ft_integration.on_training_step_end()
+            reset_cuda_stack_limit()
         if should_checkpoint:
             save_checkpoint_and_time(
                 iteration,
