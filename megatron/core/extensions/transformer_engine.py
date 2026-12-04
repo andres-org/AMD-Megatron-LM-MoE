@@ -2,6 +2,7 @@
 
 import dataclasses
 import enum
+import functools
 import inspect
 import io
 import os
@@ -80,6 +81,46 @@ except ImportError:
         HAVE_TE = False
 
 _TE_CONFIG_TYPE_KEY = "transformer_engine_config_type"
+
+
+def _install_per_stream_cublas_workspace():
+    """Give TE's non-grouped GEMMs one cuBLAS workspace per (device, current stream).
+
+    TE caches one workspace per device (`get_cublas_workspace`, functools.lru_cache) and
+    passes it to every non-grouped GEMM, whatever stream the GEMM runs on. cuBLAS must not
+    use one workspace from GEMMs that run concurrently on different streams. With MoE
+    expert-parallel A2A overlap, Megatron runs TE GEMMs on the communication stream
+    (latent `fc2_latent_proj` forward in the post-combine node and its `backward_dw`)
+    while the compute stream runs other TE GEMMs, so both would share that workspace.
+    TE's modules look `get_cublas_workspace` up in its module at call time, so replacing
+    it here covers every TE layer. UB and grouped-GEMM workspaces keep TE's behaviour.
+    """
+    try:
+        from transformer_engine.pytorch.cpp_extensions import gemm as te_gemm
+    except ImportError:
+        return
+    original = getattr(te_gemm, "get_cublas_workspace", None)
+    allocate = getattr(original, "__wrapped__", None)  # TE's uncached allocator
+    if allocate is None or getattr(original, "_megatron_per_stream", False):
+        return
+
+    # Two threads missing the same key at once could both allocate; harmless (same
+    # stream) and it does not happen here: one thread issues TE GEMMs per device.
+    @functools.lru_cache(maxsize=None)
+    def per_stream_workspace(device, stream):
+        return allocate(device, False, False)
+
+    def get_cublas_workspace(device, ub, grouped_gemm):
+        if ub or grouped_gemm:
+            return original(device, ub, grouped_gemm)
+        return per_stream_workspace(device, torch.cuda.current_stream(device).cuda_stream)
+
+    get_cublas_workspace._megatron_per_stream = True
+    te_gemm.get_cublas_workspace = get_cublas_workspace
+
+
+if HAVE_TE:
+    _install_per_stream_cublas_workspace()
 
 
 class TransformerEngineConfigType(enum.Enum):
