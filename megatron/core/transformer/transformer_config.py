@@ -1097,14 +1097,15 @@ class TransformerConfig(ModelParallelConfig):
     """Use native gfx942 E4M3FNUZ with unpacked FP32 scales for asymmetric FP8 dispatch."""
 
     moe_resident_fp8_fnuz: bool = False
-    """Use native gfx942 blockwise E4M3FNUZ GEMMs for resident routed SSSGLU experts."""
+    """Use resident blockwise FP8 routed SSSGLU experts: E4M3FNUZ on gfx942,
+    E4M3FN on Hopper. The option retains its original name for existing runs."""
 
     moe_resident_fp8_fnuz_recompute_fc1: bool = False
     """Replay resident native FC1 in backward instead of retaining its quantized preactivation."""
 
     moe_recompute_post_combine: bool = False
     """Replay the local BF16 latent projection and shared-expert add before post-MLP RMSNorm
-    backward in the native FNUZ EP overlap schedule."""
+    backward in the resident FP8 EP overlap schedule."""
 
     moe_use_fp8_activation: bool = False
     """Whether to use FP8 activation for MoE layer. Specifically, the activations of MoE layer will
@@ -2000,7 +2001,10 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_recompute_post_combine and (
             not self.moe_resident_fp8_fnuz
-            or not self.moe_fp8_dispatch_fnuz
+            or not self.moe_use_fp8_dispatch
+            or (torch.version.hip and not self.moe_fp8_dispatch_fnuz)
+            or self.moe_token_dispatcher_type != "flex"
+            or self.moe_flex_dispatcher_backend != "deepep"
             or not self.bf16
             or self.tensor_model_parallel_size != 1
             or self.sequence_parallel
@@ -2018,8 +2022,9 @@ class TransformerConfig(ModelParallelConfig):
             or self.recompute_granularity == "full"
         ):
             raise ValueError(
-                "Post-combine replay requires the eager TP1 BF16 native FNUZ EP overlap "
-                "path with non-overlapped shared experts and separate sandwich RMSNorm."
+                "Post-combine replay requires eager TP1 BF16 Flex/DeepEP EP overlap with "
+                "resident experts, native FP8 dispatch, non-overlapped shared experts and "
+                "separate sandwich RMSNorm."
             )
 
         if self.moe_resident_fp8_fnuz:

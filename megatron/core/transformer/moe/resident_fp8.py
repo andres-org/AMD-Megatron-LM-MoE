@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Resident E4M3FNUZ SSSGLU experts for the gfx942 TE list GEMM backend."""
+"""Resident E4M3 SSSGLU experts for the gfx942 and Hopper TE list GEMM backends."""
 
 import os
 from collections import deque
@@ -22,12 +22,18 @@ class _NativeBackend:
     """Only the block-scaled TE list route; never call a high-precision fallback."""
 
     def __init__(self, device):
-        if not torch.version.hip or device.type != "cuda":
-            raise RuntimeError("Resident FNUZ experts require ROCm and gfx942")
-        if device.index != torch.cuda.current_device():
-            raise RuntimeError("Set the rank's current device before using resident FNUZ experts")
-        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx942":
-            raise RuntimeError("Resident FNUZ experts require gfx942, not a different FP8 format")
+        if device.type != "cuda" or device.index != torch.cuda.current_device():
+            raise RuntimeError("Set the rank's current GPU before using resident FP8 experts")
+        if torch.version.hip:
+            if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx942":
+                raise RuntimeError("Resident FP8 experts on ROCm require gfx942")
+            dtype = torch.float8_e4m3fnuz
+            self._profile_label = "resident_fnuz"
+        else:
+            if torch.cuda.get_device_capability(device) != (9, 0):
+                raise RuntimeError("Resident FP8 experts on CUDA require Hopper (SM90)")
+            dtype = torch.float8_e4m3fn
+            self._profile_label = "resident_e4m3"
         for name in _GROUPED_SELECTORS:
             if os.environ.get(name):
                 raise RuntimeError(f"Unset {name} for the resident FNUZ TE list GEMM route")
@@ -38,15 +44,12 @@ class _NativeBackend:
 
         from megatron.core.transformer.moe.sssglu_jit import sssglu_backward, sssglu_forward
 
-        if TE_DType_To_Torch[DType.kFloat8E4M3] != torch.float8_e4m3fnuz:
-            raise RuntimeError("Resident FNUZ experts require TE's native E4M3FNUZ dtype")
+        if TE_DType_To_Torch[DType.kFloat8E4M3] != dtype:
+            raise RuntimeError(f"Resident FP8 experts require Transformer Engine to use {dtype}")
 
         def quantizer(dim, row, col):
-            # TE uses 240 / amax (FP32 RNE), clips an overflowing multiplier,
-            # and uses multiplier 1 at a zero or nonfinite maximum. It stores
-            # the reciprocal in FP32 and uses native SATFINITE/RNE conversion.
-            # Unlike the wire codec, this has no explicit tiny-scale floor.
-            # Nonfinite operands are not sanitized by the adapter.
+            # TE chooses the scale for the native type: FNUZ max 240, FN max 448.
+            # The adapter does not override TE's scale or sanitize nonfinite operands.
             return Float8BlockQuantizer(
                 DType.kFloat8E4M3,
                 rowwise=row,
@@ -84,8 +87,7 @@ class _NativeBackend:
     def gemm(self, operation, a, b, out, *, layout, accumulate=False):
         if not out:
             return
-        # Label native launches for the component qualification's HIP trace.
-        with torch.autograd.profiler.record_function(f"resident_fnuz::{operation}"):
+        with torch.autograd.profiler.record_function(f"{self._profile_label}::{operation}"):
             self._grouped(
                 a,
                 b,
@@ -342,7 +344,7 @@ class ResidentFP8Experts:
         for i, (g, d_s) in enumerate(zip(groups, ds)):
             p = g.pad(probs).unsqueeze(-1)
             value = self._replay_fc1(g, weights[i][0], xq[i], dy) if aq is None else aq[i]
-            # Preserve the saved-path BF16 -> rowwise FNUZ -> BF16 boundary.
+            # Preserve the saved-path BF16 -> rowwise FP8 -> BF16 boundary.
             a_b = self._zero_tail(backend.decode_row(value), g)
             del value
             d_a, d_p = backend.activation_backward(self._zero_tail(d_s, g), a_b, p)
@@ -410,8 +412,7 @@ class ResidentFP8Experts:
             out = [grads[params[i]] for i in record.active]
             for dest in out:
                 dest.record_stream(stream)
-            # Native gfx942 beta=1 reads/writes FP32 D directly: no FP32
-            # temporary matrix and no global gradient-accumulation fusion.
+            # Accumulate into FP32 D directly, without a temporary matrix.
             self._backend.gemm(operation, a, b, out, layout="NT", accumulate=True)
         # Include zero-expert and all-empty records. Both FC writes and prior
         # drains are ordered before any callback can make a bucket ready.

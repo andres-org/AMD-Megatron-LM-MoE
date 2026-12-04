@@ -262,6 +262,7 @@ class CPUEvent:
 def check_list_gemm_contract(adapter):
     """Check the image 910 Python/pybind list contract without executing TE."""
     backend = object.__new__(adapter._NativeBackend)
+    backend._profile_label = "resident_fnuz"
     a = [torch.empty(128, 128), torch.empty(128, 128)]
     b = [torch.empty(128, 128), torch.empty(256, 128)]
     out = [torch.empty(128, 128), torch.empty(128, 128)]
