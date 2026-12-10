@@ -92,7 +92,9 @@ def _sssglu_bwd_kernel(
         gy_scaled = gy * p[:, None]
         # partial grad_probs over this D-block: sum_d (gate(a) * b * gy)
         partial = tl.sum(tl.where(mask, gate_a * b * gy, 0.0), axis=1)
-        tl.atomic_add(gp_ptr + rm, partial, mask=rm < M)
+        # Relaxed: the default acq_rel adds an L2 writeback and invalidate around each atomic on gfx942
+        # (per-XCD L2), which made this kernel about 8x slower on MI300A. Only the sum needs atomicity.
+        tl.atomic_add(gp_ptr + rm, partial, mask=rm < M, sem="relaxed")
     else:
         gy_scaled = gy
 
